@@ -17,11 +17,11 @@ from pathlib import Path
 from flask import Flask, render_template, send_from_directory, Response, request, jsonify
 
 try:
-    from pytapo import Tapo
-    TAPO_API_AVAILABLE = True
+    from onvif import ONVIFCamera
+    ONVIF_AVAILABLE = True
 except ImportError:
-    TAPO_API_AVAILABLE = False
-    print("WARNING: pytapo not installed. Camera controls disabled. Install: pip install pytapo")
+    ONVIF_AVAILABLE = False
+    print("WARNING: onvif-zeep not installed. Camera controls disabled. Install: pip install onvif-zeep")
 
 app = Flask(__name__)
 
@@ -29,7 +29,6 @@ app = Flask(__name__)
 CAMERA_IP = os.getenv("TAPO_IP", "192.168.100.63")
 CAMERA_USER = os.getenv("TAPO_USER", "ismaelgrive")
 CAMERA_PASS = os.getenv("TAPO_PASSWORD", "")
-CLOUD_PASS = os.getenv("TAPO_CLOUD_PASSWORD", "")  # TP-Link account password for API
 STREAM_PATH = os.getenv("TAPO_STREAM", "stream1")
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8080"))
@@ -46,38 +45,32 @@ HLS_PLAYLIST = "stream.m3u8"
 
 ffmpeg_proc = None
 ffmpeg_stderr_lines = []  # last 50 lines of ffmpeg stderr
-tapo = None
+_camera = None           # lazy ONVIF camera handle
+_profile_token = None    # cached media profile token
+_ptz_node_token = None   # cached PTZ node token
 
-# --- Tapo API client ---
-def get_tapo():
-    global tapo
-    if not TAPO_API_AVAILABLE:
+# --- ONVIF Camera ---
+def get_camera():
+    global _camera, _profile_token, _ptz_node_token
+    if not ONVIF_AVAILABLE:
         return None
-    if tapo is None:
+    if _camera is None:
         try:
-            kwargs = {
-                "controlPort": 443,
-                "printDebugInformation": True,
-            }
-            if CLOUD_PASS:
-                kwargs["cloudPassword"] = CLOUD_PASS
-
-            # Try default auto-detect first
-            tapo = Tapo(CAMERA_IP, CAMERA_USER, CAMERA_PASS, **kwargs)
-            info = tapo.getBasicInfo()
-            print(f"Tapo camera connected: {info.get('device_model', 'unknown')}")
+            _camera = ONVIFCamera(CAMERA_IP, 2020, CAMERA_USER, CAMERA_PASS)
+            # Cache profile
+            media = _camera.create_media_service()
+            profiles = media.GetProfiles()
+            _profile_token = profiles[0].token
+            # Cache PTZ node
+            ptz_svc = _camera.create_ptz_service()
+            nodes = ptz_svc.GetNodes(ptz_svc.create_type('GetNodes'))
+            _ptz_node_token = nodes[0].token if nodes else None
+            info = _camera.devicemgmt.GetDeviceInformation()
+            print(f"ONVIF connected: {info.Manufacturer} {info.Model} (fw {info.FirmwareVersion})")
         except Exception as e:
-            print(f"Tapo API error (auto): {e}")
-            # Fallback: force KLAP
-            try:
-                kwargs["isKLAP"] = True
-                tapo = Tapo(CAMERA_IP, CAMERA_USER, CAMERA_PASS, **kwargs)
-                info = tapo.getBasicInfo()
-                print(f"Tapo camera connected (KLAP): {info.get('device_model', 'unknown')}")
-            except Exception as e2:
-                print(f"Tapo API error (KLAP): {e2}")
-                tapo = None
-    return tapo
+            print(f"ONVIF error: {e}")
+            _camera = None
+    return _camera
 
 
 def start_ffmpeg():
@@ -182,120 +175,146 @@ def status():
     }
 
 
-# --- Camera Control API ---
+# --- Camera Control API (ONVIF) ---
+import threading as _threading
 
-def _tapo_call(fn, *args, **kwargs):
-    """Call a tapo method and return JSON result or error."""
-    t = get_tapo()
-    if t is None:
-        return jsonify({"error": "Tapo API not available"}), 503
-    try:
-        result = fn(t, *args, **kwargs)
-        return jsonify({"ok": True, "result": result})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+_ptz_timer = None  # timer to auto-stop PTZ movement
+
+def _onvif_error(e):
+    return jsonify({"ok": False, "error": str(e)}), 500
+
+def _get_ptz():
+    c = get_camera()
+    if c is None:
+        return None, jsonify({"error": "ONVIF not connected"}), 503
+    return c.create_ptz_service(), None, None
 
 
 @app.route("/api/info")
 def api_info():
-    t = get_tapo()
-    if t is None:
-        return jsonify({"error": "Tapo API not available"}), 503
+    c = get_camera()
+    if c is None:
+        return jsonify({"error": "ONVIF not connected"}), 503
     try:
-        info = t.getBasicInfo()
-        return jsonify({"ok": True, "model": info.get("device_model", "?"), "info": info})
+        info = c.devicemgmt.GetDeviceInformation()
+        return jsonify({
+            "ok": True,
+            "model": info.Model,
+            "manufacturer": info.Manufacturer,
+            "firmware": info.FirmwareVersion,
+        })
     except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
-
-
-@app.route("/api/ptz/move", methods=["POST"])
-def api_ptz_move():
-    """Move PTZ: {x: float, y: float} range typically -1 to 1"""
-    data = request.get_json(force=True)
-    x = float(data.get("x", 0))
-    y = float(data.get("y", 0))
-    return _tapo_call(lambda t: t.moveMotor(x, y))
+        return _onvif_error(e)
 
 
 @app.route("/api/ptz/step", methods=["POST"])
 def api_ptz_step():
-    """Move PTZ by angle: {angle: str} e.g. 'right', 'left', 'up', 'down'"""
+    """Move PTZ directionally. {angle: 'up'|'down'|'left'|'right'}"""
+    ptz, err, code = _get_ptz()
+    if err: return err, code
+
     data = request.get_json(force=True)
     angle = data.get("angle", "right")
-    return _tapo_call(lambda t: t.moveMotorStep(angle))
+    directions = {"up": (0, 0.3), "down": (0, -0.3), "left": (-0.3, 0), "right": (0.3, 0)}
+    pan, tilt = directions.get(angle, (0.3, 0))
+
+    try:
+        move = ptz.create_type("ContinuousMove")
+        move.ProfileToken = _profile_token
+        move.Velocity = {"PanTilt": {"x": pan, "y": tilt}}
+        ptz.ContinuousMove(move)
+
+        # Auto-stop after 400ms
+        global _ptz_timer
+        if _ptz_timer:
+            _ptz_timer.cancel()
+        def _stop():
+            try:
+                ptz.Stop({"ProfileToken": _profile_token})
+            except Exception:
+                pass
+        _ptz_timer = _threading.Timer(0.4, _stop)
+        _ptz_timer.start()
+
+        return jsonify({"ok": True})
+    except Exception as e:
+        return _onvif_error(e)
 
 
 @app.route("/api/ptz/calibrate", methods=["POST"])
 def api_ptz_calibrate():
-    return _tapo_call(lambda t: t.calibrateMotor())
+    ptz, err, code = _get_ptz()
+    if err: return err, code
+    try:
+        ptz.Stop({"ProfileToken": _profile_token})
+        return jsonify({"ok": True})
+    except Exception as e:
+        return _onvif_error(e)
 
 
 @app.route("/api/presets")
 def api_presets():
-    return _tapo_call(lambda t: t.getPresets())
+    ptz, err, code = _get_ptz()
+    if err: return err, code
+    try:
+        presets = ptz.GetPresets({"ProfileToken": _profile_token})
+        result = []
+        for p in presets:
+            result.append({"id": p.token, "name": getattr(p, "Name", p.token)})
+        return jsonify({"ok": True, "result": result})
+    except Exception as e:
+        return _onvif_error(e)
 
 
 @app.route("/api/presets/goto", methods=["POST"])
 def api_presets_goto():
+    ptz, err, code = _get_ptz()
+    if err: return err, code
     data = request.get_json(force=True)
     preset_id = data.get("id")
-    return _tapo_call(lambda t: t.setPreset(preset_id))
+    try:
+        ptz.GotoPreset({"ProfileToken": _profile_token, "PresetToken": preset_id})
+        return jsonify({"ok": True})
+    except Exception as e:
+        return _onvif_error(e)
 
 
-@app.route("/api/privacy", methods=["GET", "POST"])
-def api_privacy():
-    if request.method == "GET":
-        return _tapo_call(lambda t: t.getPrivacyMode())
-    else:
-        data = request.get_json(force=True)
-        return _tapo_call(lambda t: t.setPrivacyMode(data.get("enabled", False)))
+@app.route("/api/nightmode", methods=["GET"])
+def api_nightmode_get():
+    c = get_camera()
+    if c is None:
+        return jsonify({"error": "ONVIF not connected"}), 503
+    try:
+        imaging = c.create_imaging_service()
+        media = c.create_media_service()
+        profiles = media.GetProfiles()
+        vs_token = profiles[0].VideoSourceConfiguration.SourceToken
+        settings = imaging.GetImagingSettings({"VideoSourceToken": vs_token})
+        return jsonify({"ok": True, "result": {
+            "brightness": settings.Brightness,
+            "contrast": settings.Contrast,
+            "saturation": settings.ColorSaturation,
+        }})
+    except Exception as e:
+        return _onvif_error(e)
 
 
-@app.route("/api/led", methods=["GET", "POST"])
-def api_led():
-    if request.method == "GET":
-        return _tapo_call(lambda t: t.getLED())
-    else:
-        data = request.get_json(force=True)
-        return _tapo_call(lambda t: t.setLEDEnabled(data.get("enabled", False)))
+# Tapo-proprietary features — not available via ONVIF, return graceful decline
+_ONVIF_UNSUPPORTED_PATHS = [
+    ("/api/privacy", ["GET", "POST"]),
+    ("/api/led", ["GET", "POST"]),
+    ("/api/autotrack", ["GET", "POST"]),
+    ("/api/audio", ["GET"]),
+    ("/api/speaker/volume", ["POST"]),
+    ("/api/microphone/mute", ["POST"]),
+]
 
-
-@app.route("/api/nightmode", methods=["GET", "POST"])
-def api_nightmode():
-    if request.method == "GET":
-        return _tapo_call(lambda t: t.getDayNightMode())
-    else:
-        data = request.get_json(force=True)
-        mode = data.get("mode", "auto")  # "auto", "day", "night"
-        return _tapo_call(lambda t: t.setDayNightMode(mode))
-
-
-@app.route("/api/autotrack", methods=["GET", "POST"])
-def api_autotrack():
-    if request.method == "GET":
-        return _tapo_call(lambda t: t.getAutoTrackTarget())
-    else:
-        data = request.get_json(force=True)
-        return _tapo_call(lambda t: t.setAutoTrackTarget(data.get("enabled", False)))
-
-
-@app.route("/api/audio", methods=["GET"])
-def api_audio():
-    return _tapo_call(lambda t: t.getAudioConfig())
-
-
-@app.route("/api/speaker/volume", methods=["POST"])
-def api_speaker_volume():
-    data = request.get_json(force=True)
-    vol = int(data.get("volume", 50))
-    return _tapo_call(lambda t: t.setSpeakerVolume(vol))
-
-
-@app.route("/api/microphone/mute", methods=["POST"])
-def api_mic_mute():
-    data = request.get_json(force=True)
-    mute = data.get("mute", False)
-    return _tapo_call(lambda t: t.setMicrophone(mute=mute))
+for _path, _methods in _ONVIF_UNSUPPORTED_PATHS:
+    def _make_handler(path, methods_hint):
+        def handler():
+            return jsonify({"ok": False, "error": f"{path} not available via ONVIF — requires Tapo HTTPS API (blocked by firmware)"}), 503
+        return handler
+    app.add_url_rule(_path, _path.replace("/", "_") + "_onvif_skip", _make_handler(_path, _methods), methods=_methods)
 
 
 # --- Main ---
