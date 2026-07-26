@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tapo Camera Viewer</title>
+    <link href="https://unpkg.com/video.js@8/dist/video-js.min.css" rel="stylesheet">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            background: #0f0f0f;
+            color: #e0e0e0;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            height: 100vh;
+            padding: 20px;
+            overflow: hidden;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 1100px;
+            height: 100%;
+            margin: 0 auto;
+            display: flex;
+            flex-direction: column;
+        }
+
+        header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 12px;
+            flex-shrink: 0;
+        }
+
+        h1 {
+            font-size: 1.2rem;
+            font-weight: 600;
+            color: #fff;
+        }
+
+        .status {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 0.8rem;
+            color: #888;
+        }
+
+        .dot {
+            width: 8px; height: 8px;
+            border-radius: 50%;
+            display: inline-block;
+        }
+        .dot.live { background: #4ade80; box-shadow: 0 0 6px #4ade80; }
+        .dot.dead { background: #f87171; }
+
+        .main-area {
+            display: flex;
+            gap: 12px;
+            flex: 1;
+            min-height: 0;
+        }
+
+        .video-wrapper {
+            position: relative;
+            background: #1a1a1a;
+            border-radius: 12px;
+            box-shadow: 0 4px 24px rgba(0,0,0,0.5);
+            flex: 1;
+            min-width: 0;
+            overflow: hidden;
+        }
+
+        .video-js {
+            background: #1a1a1a;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            width: 100% !important;
+            height: 100% !important;
+        }
+        .vjs-tech { object-fit: contain !important; }
+        .vjs-control-bar { background: rgba(0,0,0,0.6) !important; }
+        .vjs-big-play-button {
+            background: rgba(255,255,255,0.15) !important;
+            border: 2px solid rgba(255,255,255,0.3) !important;
+            border-radius: 50% !important;
+            width: 64px !important; height: 64px !important;
+            line-height: 60px !important;
+            margin-left: -32px !important; margin-top: -32px !important;
+        }
+
+        .placeholder {
+            display: none;
+            position: absolute; inset: 0;
+            align-items: center; justify-content: center;
+            background: #1a1a1a; color: #666; font-size: 1rem;
+        }
+        .placeholder.visible { display: flex; }
+        .spinner {
+            width: 32px; height: 32px;
+            border: 3px solid #333; border-top-color: #888;
+            border-radius: 50%;
+            animation: spin 0.8s linear infinite;
+            margin-right: 12px;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+
+        /* ---- Controls Panel ---- */
+        .controls {
+            width: 260px;
+            flex-shrink: 0;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            overflow-y: auto;
+        }
+
+        .ctrl-group {
+            background: #1a1a1a;
+            border-radius: 10px;
+            padding: 12px;
+        }
+        .ctrl-group h3 {
+            font-size: 0.75rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: #666;
+            margin-bottom: 10px;
+        }
+
+        /* PTZ D-Pad */
+        .ptz-pad {
+            display: grid;
+            grid-template: 1fr 1fr 1fr / 1fr 1fr 1fr;
+            gap: 4px;
+            width: 140px;
+            margin: 0 auto;
+        }
+        .ptz-btn {
+            width: 100%;
+            aspect-ratio: 1;
+            border: 1px solid #333;
+            border-radius: 8px;
+            background: #252525;
+            color: #aaa;
+            cursor: pointer;
+            font-size: 1.1rem;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: background 0.15s;
+            user-select: none;
+        }
+        .ptz-btn:hover { background: #333; color: #fff; }
+        .ptz-btn:active { background: #444; }
+        .ptz-btn.up    { grid-area: 1 / 2; }
+        .ptz-btn.left  { grid-area: 2 / 1; }
+        .ptz-btn.home  { grid-area: 2 / 2; font-size: 0.65rem; border-radius: 50%; }
+        .ptz-btn.right { grid-area: 2 / 3; }
+        .ptz-btn.down  { grid-area: 3 / 2; }
+
+        /* Toggles */
+        .toggles {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .toggle-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .toggle-row label {
+            font-size: 0.85rem;
+            color: #bbb;
+        }
+        .switch {
+            position: relative;
+            width: 42px; height: 24px;
+        }
+        .switch input { opacity: 0; width: 0; height: 0; }
+        .slider {
+            position: absolute; inset: 0;
+            background: #333;
+            border-radius: 24px;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+        .slider::before {
+            content: "";
+            position: absolute;
+            width: 18px; height: 18px;
+            left: 3px; bottom: 3px;
+            background: #888;
+            border-radius: 50%;
+            transition: transform 0.2s;
+        }
+        input:checked + .slider { background: #4ade80; }
+        input:checked + .slider::before { transform: translateX(18px); background: #fff; }
+
+        /* Night mode */
+        .mode-select {
+            display: flex;
+            gap: 4px;
+        }
+        .mode-btn {
+            flex: 1;
+            padding: 6px 4px;
+            border: 1px solid #333;
+            border-radius: 6px;
+            background: #252525;
+            color: #888;
+            cursor: pointer;
+            font-size: 0.78rem;
+            text-align: center;
+            transition: all 0.15s;
+        }
+        .mode-btn:hover { background: #333; color: #ccc; }
+        .mode-btn.active { background: #4ade80; color: #000; border-color: #4ade80; font-weight: 600; }
+
+        /* Volume */
+        .vol-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .vol-row input[type=range] {
+            flex: 1;
+            accent-color: #4ade80;
+        }
+        .vol-val {
+            font-size: 0.8rem;
+            color: #888;
+            min-width: 32px;
+            text-align: right;
+        }
+
+        /* Presets */
+        .preset-list {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 4px;
+        }
+        .preset-chip {
+            padding: 4px 10px;
+            border: 1px solid #333;
+            border-radius: 14px;
+            background: #252525;
+            color: #aaa;
+            cursor: pointer;
+            font-size: 0.78rem;
+            transition: all 0.15s;
+        }
+        .preset-chip:hover { background: #333; color: #fff; }
+        .preset-chip.active { background: #4ade80; color: #000; border-color: #4ade80; }
+
+        .api-error {
+            font-size: 0.72rem;
+            color: #f87171;
+            margin-top: 6px;
+            display: none;
+        }
+
+        .info-bar {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 24px;
+            margin-top: 8px;
+            font-size: 0.75rem;
+            color: #444;
+            flex-shrink: 0;
+        }
+
+        @media (max-width: 760px) {
+            .main-area { flex-direction: column; }
+            .controls {
+                width: 100%;
+                flex-shrink: 1;
+                flex-direction: row;
+                flex-wrap: wrap;
+                gap: 6px;
+                overflow-y: visible;
+            }
+            .ctrl-group { flex: 1; min-width: 160px; }
+            .video-wrapper { flex: 1 1 300px; }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>Tapo Camera</h1>
+            <div class="status">
+                <span id="status-dot" class="dot dead"></span>
+                <span id="status-text">connecting…</span>
+            </div>
+        </header>
+
+        <div class="main-area">
+            <div class="video-wrapper">
+                <div id="placeholder" class="placeholder visible">
+                    <div class="spinner"></div> loading stream…
+                </div>
+                <video id="tapo-video" class="video-js vjs-default-skin" controls autoplay muted playsinline>
+                    <source src="/hls/stream.m3u8" type="application/x-mpegURL">
+                </video>
+            </div>
+
+            <div class="controls">
+                <!-- PTZ -->
+                <div class="ctrl-group" id="ptz-group">
+                    <h3>Pan / Tilt</h3>
+                    <div class="ptz-pad">
+                        <button class="ptz-btn up"    onclick="ptz('up')"    title="Tilt Up">▲</button>
+                        <button class="ptz-btn left"  onclick="ptz('left')"  title="Pan Left">◀</button>
+                        <button class="ptz-btn home"  onclick="ptz('calibrate')" title="Calibrate">⌂</button>
+                        <button class="ptz-btn right" onclick="ptz('right')" title="Pan Right">▶</button>
+                        <button class="ptz-btn down"  onclick="ptz('down')"  title="Tilt Down">▼</button>
+                    </div>
+                    <div id="ptz-error" class="api-error"></div>
+                </div>
+
+                <!-- Toggles -->
+                <div class="ctrl-group">
+                    <h3>Camera</h3>
+                    <div class="toggles">
+                        <div class="toggle-row">
+                            <label>Privacy Mode</label>
+                            <label class="switch">
+                                <input type="checkbox" id="toggle-privacy" onchange="apiToggle('/api/privacy', this.checked)">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                        <div class="toggle-row">
+                            <label>Status LED</label>
+                            <label class="switch">
+                                <input type="checkbox" id="toggle-led" onchange="apiToggle('/api/led', this.checked)">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                        <div class="toggle-row">
+                            <label>Auto-Track</label>
+                            <label class="switch">
+                                <input type="checkbox" id="toggle-autotrack" onchange="apiToggle('/api/autotrack', this.checked)">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Night Mode -->
+                <div class="ctrl-group">
+                    <h3>Night Mode</h3>
+                    <div class="mode-select" id="nightmode-group">
+                        <button class="mode-btn" data-mode="auto" onclick="setNightMode('auto')">Auto</button>
+                        <button class="mode-btn" data-mode="day"  onclick="setNightMode('day')">Day</button>
+                        <button class="mode-btn" data-mode="night" onclick="setNightMode('night')">Night</button>
+                    </div>
+                </div>
+
+                <!-- Audio -->
+                <div class="ctrl-group">
+                    <h3>Audio</h3>
+                    <div class="vol-row">
+                        <span style="font-size:0.8rem;color:#888">🔊</span>
+                        <input type="range" id="speaker-vol" min="0" max="100" value="50"
+                               oninput="document.getElementById('vol-val').textContent=this.value"
+                               onchange="setSpeakerVolume(this.value)">
+                        <span id="vol-val" class="vol-val">50</span>
+                    </div>
+                    <div class="toggle-row" style="margin-top:8px">
+                        <label>Mic Mute</label>
+                        <label class="switch">
+                            <input type="checkbox" id="toggle-mic" onchange="apiToggle('/api/microphone/mute', this.checked)">
+                            <span class="slider"></span>
+                        </label>
+                    </div>
+                </div>
+
+                <!-- Presets -->
+                <div class="ctrl-group" id="presets-group" style="display:none">
+                    <h3>Presets</h3>
+                    <div class="preset-list" id="preset-list"></div>
+                </div>
+            </div>
+        </div>
+
+        <div class="info-bar">
+            <span id="resolution">—</span>
+            <span id="model-name">—</span>
+        </div>
+    </div>
+
+    <script src="https://unpkg.com/video.js@8/dist/video.min.js"></script>
+    <script>
+        // --- Video player ---
+        const player = videojs('tapo-video', {
+            controls: true, autoplay: true, muted: true, playsinline: true,
+            preload: 'auto', liveui: true,
+            liveTracker: { trackingThreshold: 3 },
+            html5: { hls: { overrideNative: true }, nativeVideoTracks: false, nativeAudioTracks: false, nativeTextTracks: false },
+        });
+
+        const statusDot = document.getElementById('status-dot');
+        const statusText = document.getElementById('status-text');
+        const placeholder = document.getElementById('placeholder');
+        const resolutionEl = document.getElementById('resolution');
+        const modelEl = document.getElementById('model-name');
+
+        player.on('waiting', () => {
+            placeholder.classList.add('visible');
+            statusDot.className = 'dot dead';
+            statusText.textContent = 'buffering…';
+        });
+        player.on('playing', () => {
+            placeholder.classList.remove('visible');
+            statusDot.className = 'dot live';
+            statusText.textContent = 'live';
+        });
+        player.on('error', () => {
+            placeholder.classList.add('visible');
+            placeholder.innerHTML = '<span style="color:#f87171">⚠ stream error — check camera</span>';
+            statusDot.className = 'dot dead';
+            statusText.textContent = 'error';
+        });
+        player.on('loadedmetadata', () => {
+            const w = player.videoWidth(), h = player.videoHeight();
+            if (w && h) resolutionEl.textContent = `${w}×${h}`;
+        });
+
+        setInterval(async () => {
+            try {
+                const res = await fetch('/status');
+                const data = await res.json();
+                if (!data.ffmpeg_alive) {
+                    statusDot.className = 'dot dead';
+                    statusText.textContent = 'ffmpeg down';
+                }
+            } catch {}
+        }, 5000);
+
+        // --- API helpers ---
+        async function apiPost(url, body) {
+            try {
+                const res = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body)
+                });
+                return await res.json();
+            } catch (e) {
+                return { ok: false, error: e.message };
+            }
+        }
+
+        async function apiGet(url) {
+            try {
+                const res = await fetch(url);
+                return await res.json();
+            } catch (e) {
+                return { ok: false, error: e.message };
+            }
+        }
+
+        async function apiToggle(url, enabled) {
+            const r = await apiPost(url, { enabled });
+            if (!r.ok) console.warn('Toggle failed:', r.error);
+        }
+
+        // --- PTZ ---
+        function ptz(dir) {
+            const errEl = document.getElementById('ptz-error');
+            errEl.style.display = 'none';
+            if (dir === 'calibrate') {
+                apiPost('/api/ptz/calibrate', {}).then(r => {
+                    if (!r.ok) { errEl.textContent = r.error; errEl.style.display = 'block'; }
+                });
+            } else {
+                const angles = { up: 'up', down: 'down', left: 'left', right: 'right' };
+                apiPost('/api/ptz/step', { angle: angles[dir] }).then(r => {
+                    if (!r.ok) { errEl.textContent = r.error; errEl.style.display = 'block'; }
+                });
+            }
+        }
+
+        // --- Night mode ---
+        async function setNightMode(mode) {
+            const r = await apiPost('/api/nightmode', { mode });
+            if (r.ok) {
+                document.querySelectorAll('#nightmode-group .mode-btn').forEach(b => {
+                    b.classList.toggle('active', b.dataset.mode === mode);
+                });
+            }
+        }
+
+        // --- Speaker volume ---
+        async function setSpeakerVolume(vol) {
+            await apiPost('/api/speaker/volume', { volume: parseInt(vol) });
+        }
+
+        // --- Init: poll camera state ---
+        async function refreshState() {
+            // Camera info
+            const info = await apiGet('/api/info');
+            if (info.ok && info.model) {
+                modelEl.textContent = info.model;
+            }
+
+            // Get current states and sync toggles
+            const [priv, led, autotrack, night, presets] = await Promise.all([
+                apiGet('/api/privacy'),
+                apiGet('/api/led'),
+                apiGet('/api/autotrack'),
+                apiGet('/api/nightmode'),
+                apiGet('/api/presets'),
+            ]);
+
+            if (priv.ok) {
+                const el = document.getElementById('toggle-privacy');
+                if (priv.result && typeof priv.result === 'object') {
+                    el.checked = priv.result.enabled === 'on' || priv.result.enabled === true;
+                }
+            }
+            if (led.ok) {
+                const el = document.getElementById('toggle-led');
+                if (led.result && typeof led.result === 'object') {
+                    el.checked = led.result.enabled === 'on' || led.result.enabled === true;
+                }
+            }
+            if (autotrack.ok) {
+                const el = document.getElementById('toggle-autotrack');
+                if (autotrack.result && typeof autotrack.result === 'object') {
+                    el.checked = autotrack.result.enabled === 'on' || autotrack.result.enabled === true;
+                }
+            }
+            if (night.ok && night.result) {
+                const mode = night.result.mode || night.result;
+                document.querySelectorAll('#nightmode-group .mode-btn').forEach(b => {
+                    b.classList.toggle('active', b.dataset.mode === mode);
+                });
+            }
+            if (presets.ok && presets.result && Array.isArray(presets.result)) {
+                const group = document.getElementById('presets-group');
+                const list = document.getElementById('preset-list');
+                list.innerHTML = presets.result.map(p =>
+                    `<button class="preset-chip" onclick="gotoPreset('${p.id || p.name}')">${p.name || p.id}</button>`
+                ).join('');
+                group.style.display = presets.result.length ? 'block' : 'none';
+            }
+
+            // Hide PTZ if it fails (non-PTZ camera)
+            const ptzTest = await apiPost('/api/ptz/step', { angle: 'right' });
+            if (!ptzTest.ok && ptzTest.error) {
+                // don't hide, just note — user might trigger it later
+            }
+        }
+
+        async function gotoPreset(id) {
+            await apiPost('/api/presets/goto', { id });
+        }
+
+        // Initial load
+        refreshState();
+    </script>
+</body>
+</html>
